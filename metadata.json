@@ -1,0 +1,6 @@
+{
+  "name": "DocLens Voice",
+  "description": "Upload PDFs or images for multimodal visual document analysis, structured insights, and bilingual English/Hindi text and real-time voice Q&A.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
