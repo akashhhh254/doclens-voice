@@ -633,6 +633,126 @@ Strict Grounding Rules:
     }
   });
 
+  // Turn-based voice Q&A endpoint (used automatically if WebSocket /live is unavailable)
+  app.post("/api/voice-turn", async (req, res) => {
+    try {
+      if (!process.env.GEMINI_API_KEY) {
+        res.status(500).json({
+          error: "GEMINI_API_KEY is missing. Configure it in Settings > Secrets.",
+        });
+        return;
+      }
+
+      const {
+        audioBase64,
+        mimeType = "audio/webm",
+        documentContext = "",
+        languagePreference = "auto",
+        history = [],
+        voiceName = "Kore",
+      } = req.body as {
+        audioBase64: string;
+        mimeType?: string;
+        documentContext?: string;
+        languagePreference?: "auto" | "en" | "hi";
+        history?: Array<{ role: "user" | "assistant"; text: string }>;
+        voiceName?: string;
+      };
+
+      if (!audioBase64) {
+        res.status(400).json({ error: "No audio provided." });
+        return;
+      }
+
+      const transcriptResp = await withRetry(() =>
+        ai.models.generateContent({
+          model: "gemini-3.5-transcribe",
+          contents: {
+            parts: [
+              { inlineData: { mimeType, data: audioBase64 } },
+              {
+                text: "Transcribe this speech accurately in the spoken language (English or Hindi).",
+              },
+            ],
+          },
+        })
+      );
+
+      const userTranscript = (transcriptResp.text ?? "").trim();
+      if (!userTranscript) {
+        res.json({ userTranscript: "", assistantText: "", audioBase64: null });
+        return;
+      }
+
+      const langDirective =
+        languagePreference === "hi"
+          ? "Always reply in clear Hindi (Devanagari script)."
+          : languagePreference === "en"
+          ? "Always reply in clear English."
+          : "Reply in the same language as the user's question (English or Hindi).";
+
+      const recentHistory = history
+        .slice(-8)
+        .map((m) => `${m.role === "user" ? "User" : "Assistant"}: ${m.text}`)
+        .join("\n\n");
+
+      const answerResp = await withRetry(() =>
+        ai.models.generateContent({
+          model: "gemini-4-hydrogen",
+          contents: `=== DOCUMENT KNOWLEDGE ===\n${documentContext || "No documents uploaded."}\n\n=== HISTORY ===\n${recentHistory}\n\n=== USER QUESTION ===\n${userTranscript}`,
+          config: {
+            systemInstruction: `You are DocLens Voice. Answer strictly from the uploaded document content, citing page numbers like [Page 2]. If not present in the document, state that clearly. Keep spoken answers concise and clear. ${langDirective}`,
+          },
+        })
+      );
+
+      const assistantText = (answerResp.text ?? "").trim();
+      let outAudioBase64: string | null = null;
+      const cleaned = stripMarkdownForSpeech(assistantText).slice(0, 2400);
+
+      if (cleaned) {
+        const ttsResp = await withRetry(() =>
+          ttsAi.models.generateContent({
+            model: "gemini-3.8-flash-lite-tts",
+            contents: [
+              {
+                role: "user",
+                parts: [
+                  {
+                    text: cleaned,
+                    speechMetadata: {
+                      style:
+                        "Clear, warm, natural voice assistant in English or Hindi",
+                    },
+                  },
+                ],
+              },
+            ],
+            config: {
+              responseModalities: ["AUDIO"],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName },
+                },
+              },
+            },
+          })
+        );
+        outAudioBase64 =
+          ttsResp.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data ?? null;
+      }
+
+      res.json({
+        userTranscript,
+        assistantText,
+        audioBase64: outAudioBase64,
+      });
+    } catch (err) {
+      const { status, message } = formatApiError(err);
+      res.status(status).json({ error: message });
+    }
+  });
+
   // Ensure API errors (including malformed JSON or oversized bodies) always return JSON
   app.use(
     (

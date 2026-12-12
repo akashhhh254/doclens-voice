@@ -46,6 +46,17 @@ function base64Int16ToFloat32(base64: string): Float32Array {
   return float32;
 }
 
+async function blobToBase64(blob: Blob): Promise<string> {
+  const buffer = await blob.arrayBuffer();
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
 export class LiveVoiceController {
   private ws: WebSocket | null = null;
   private inputCtx: AudioContext | null = null;
@@ -58,6 +69,19 @@ export class LiveVoiceController {
   private nextStartTime = 0;
   private muted = false;
   private ready = false;
+  private stopped = false;
+
+  // Turn-based HTTP fallback state (activates automatically if WebSocket /live is unavailable)
+  private fallbackMode = false;
+  private mediaRecorder: MediaRecorder | null = null;
+  private recordedChunks: BlobPart[] = [];
+  private speechDetected = false;
+  private lastSpeechAt = 0;
+  private turnBusy = false;
+  private currentContext = '';
+  private currentLang: LanguagePreference = 'auto';
+  private currentVoice = 'Kore';
+
   private callbacks: LiveVoiceCallbacks;
 
   constructor(callbacks: LiveVoiceCallbacks) {
@@ -71,6 +95,11 @@ export class LiveVoiceController {
     activePageImage?: { data: string; mimeType: string };
   }): Promise<void> {
     this.stop();
+    this.stopped = false;
+    this.fallbackMode = false;
+    this.currentContext = options.documentContext;
+    this.currentLang = options.languagePreference;
+    this.currentVoice = options.voiceName || 'Kore';
     this.callbacks.onStateChange('connecting');
 
     try {
@@ -105,13 +134,19 @@ export class LiveVoiceController {
     const wsUrl = `${protocol}//${window.location.host}/live`;
     this.ws = new WebSocket(wsUrl);
 
+    const connectTimeout = window.setTimeout(() => {
+      if (!this.ready && !this.stopped && !this.fallbackMode) {
+        this.activateTurnFallback();
+      }
+    }, 3500);
+
     this.ws.onopen = () => {
       this.ws?.send(
         JSON.stringify({
           type: 'init',
           documentContext: options.documentContext,
           languagePreference: options.languagePreference,
-          voiceName: options.voiceName || 'Kore',
+          voiceName: this.currentVoice,
           ...(options.activePageImage
             ? {
                 data: options.activePageImage.data,
@@ -132,6 +167,7 @@ export class LiveVoiceController {
         };
 
         if (msg.type === 'ready') {
+          window.clearTimeout(connectTimeout);
           this.ready = true;
           this.startMicStreaming();
           this.callbacks.onStateChange('listening');
@@ -152,6 +188,7 @@ export class LiveVoiceController {
             this.callbacks.onStateChange('listening');
           }
         } else if (msg.type === 'error') {
+          window.clearTimeout(connectTimeout);
           this.callbacks.onStateChange('error');
           this.callbacks.onError(msg.message || 'Voice session error.');
           this.stopCleanupOnly();
@@ -164,16 +201,185 @@ export class LiveVoiceController {
     };
 
     this.ws.onerror = () => {
-      this.callbacks.onStateChange('error');
-      this.callbacks.onError('WebSocket connection to Live Voice failed.');
-      this.stopCleanupOnly();
+      window.clearTimeout(connectTimeout);
+      if (!this.ready && !this.stopped && !this.fallbackMode) {
+        this.activateTurnFallback();
+      } else if (this.ready) {
+        this.callbacks.onStateChange('error');
+        this.callbacks.onError('WebSocket connection to Live Voice failed.');
+        this.stopCleanupOnly();
+      }
     };
 
     this.ws.onclose = () => {
-      if (this.ready) {
+      window.clearTimeout(connectTimeout);
+      if (!this.ready && !this.stopped && !this.fallbackMode) {
+        this.activateTurnFallback();
+      } else if (this.ready && !this.fallbackMode) {
         this.stop();
       }
     };
+  }
+
+  private activateTurnFallback(): void {
+    if (this.stopped || this.fallbackMode) return;
+    this.fallbackMode = true;
+    this.ready = true;
+
+    if (this.ws) {
+      try {
+        this.ws.close();
+      } catch {
+        // ignore
+      }
+      this.ws = null;
+    }
+
+    this.startFallbackVadAndRecorder();
+    this.callbacks.onStateChange('listening');
+  }
+
+  private startFallbackVadAndRecorder(): void {
+    if (!this.inputCtx || !this.stream) return;
+
+    this.sourceNode = this.inputCtx.createMediaStreamSource(this.stream);
+    this.processorNode = this.inputCtx.createScriptProcessor(4096, 1, 1);
+    this.silentGainNode = this.inputCtx.createGain();
+    this.silentGainNode.gain.value = 0;
+
+    this.sourceNode.connect(this.processorNode);
+    this.processorNode.connect(this.silentGainNode);
+    this.silentGainNode.connect(this.inputCtx.destination);
+
+    const startRecorder = () => {
+      if (!this.stream || this.stopped || !this.fallbackMode) return;
+      this.recordedChunks = [];
+      this.speechDetected = false;
+      this.lastSpeechAt = 0;
+
+      const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+        ? 'audio/webm;codecs=opus'
+        : MediaRecorder.isTypeSupported('audio/webm')
+        ? 'audio/webm'
+        : '';
+
+      const rec = mimeType
+        ? new MediaRecorder(this.stream, { mimeType })
+        : new MediaRecorder(this.stream);
+      this.mediaRecorder = rec;
+
+      rec.ondataavailable = (ev) => {
+        if (ev.data.size > 0) {
+          this.recordedChunks.push(ev.data);
+        }
+      };
+
+      rec.onstop = async () => {
+        if (this.stopped || !this.fallbackMode) return;
+        const chunks = this.recordedChunks;
+        this.recordedChunks = [];
+        if (chunks.length === 0 || !this.speechDetected) {
+          if (!this.turnBusy && !this.stopped) startRecorder();
+          return;
+        }
+        await this.processFallbackTurn(
+          new Blob(chunks, { type: rec.mimeType || 'audio/webm' }),
+          rec.mimeType || 'audio/webm',
+          startRecorder
+        );
+      };
+
+      rec.start(250);
+    };
+
+    startRecorder();
+
+    this.processorNode.onaudioprocess = (e) => {
+      if (this.stopped || !this.fallbackMode) return;
+      if (this.muted || this.turnBusy) {
+        this.callbacks.onMicLevel(0);
+        return;
+      }
+
+      const channelData = e.inputBuffer.getChannelData(0);
+      let sum = 0;
+      for (let i = 0; i < channelData.length; i++) {
+        sum += channelData[i] * channelData[i];
+      }
+      const rms = Math.sqrt(sum / channelData.length);
+      this.callbacks.onMicLevel(Math.min(1, rms * 5.5));
+
+      const now = Date.now();
+      if (rms > 0.022) {
+        this.speechDetected = true;
+        this.lastSpeechAt = now;
+      } else if (
+        this.speechDetected &&
+        this.lastSpeechAt > 0 &&
+        now - this.lastSpeechAt > 1500 &&
+        this.mediaRecorder &&
+        this.mediaRecorder.state === 'recording'
+      ) {
+        this.turnBusy = true;
+        this.mediaRecorder.stop();
+      }
+    };
+  }
+
+  private async processFallbackTurn(
+    blob: Blob,
+    mimeType: string,
+    restartRecorder: () => void
+  ): Promise<void> {
+    try {
+      const audioBase64 = await blobToBase64(blob);
+      const res = await fetch('/api/voice-turn', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          audioBase64,
+          mimeType,
+          documentContext: this.currentContext,
+          languagePreference: this.currentLang,
+          voiceName: this.currentVoice,
+        }),
+      });
+      const text = await res.text();
+      const data = JSON.parse(text) as {
+        userTranscript?: string;
+        assistantText?: string;
+        audioBase64?: string | null;
+        error?: string;
+      };
+
+      if (!res.ok) {
+        throw new Error(data.error || `Voice request failed (HTTP ${res.status})`);
+      }
+
+      if (data.userTranscript) {
+        this.callbacks.onInputTranscript(data.userTranscript);
+      }
+      if (data.assistantText) {
+        this.callbacks.onOutputTranscript(data.assistantText);
+      }
+      this.callbacks.onTurnComplete();
+
+      if (data.audioBase64 && !this.stopped) {
+        this.callbacks.onStateChange('speaking');
+        await new Promise<void>((resolve) => {
+          playWavBase64(data.audioBase64!, () => resolve());
+        });
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Voice turn failed.';
+      this.callbacks.onError(msg);
+    } finally {
+      this.turnBusy = false;
+      if (!this.stopped && this.fallbackMode) {
+        this.callbacks.onStateChange('listening');
+        restartRecorder();
+      }
+    }
   }
 
   private startMicStreaming(): void {
@@ -262,6 +468,9 @@ export class LiveVoiceController {
   }
 
   sendText(text: string): boolean {
+    if (this.fallbackMode) {
+      return false; // Let App.tsx handle typed messages via /api/chat in fallback mode
+    }
     if (!this.ready || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
       return false;
     }
@@ -280,6 +489,8 @@ export class LiveVoiceController {
     documentContext: string,
     languagePreference: LanguagePreference
   ): void {
+    this.currentContext = documentContext;
+    this.currentLang = languagePreference;
     if (!this.ready || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
       return;
     }
@@ -294,7 +505,21 @@ export class LiveVoiceController {
 
   private stopCleanupOnly(): void {
     this.ready = false;
+    this.stopped = true;
+    this.fallbackMode = false;
+    this.turnBusy = false;
     this.clearPlaybackQueue();
+    stopWavPlayback();
+
+    if (this.mediaRecorder && this.mediaRecorder.state !== 'inactive') {
+      try {
+        this.mediaRecorder.stop();
+      } catch {
+        // ignore
+      }
+    }
+    this.mediaRecorder = null;
+    this.recordedChunks = [];
 
     if (this.processorNode) {
       this.processorNode.onaudioprocess = null;
