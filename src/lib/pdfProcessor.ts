@@ -1,8 +1,9 @@
 import * as pdfjsLib from 'pdfjs-dist';
-import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+import pdfWorkerCode from 'pdfjs-dist/build/pdf.worker.min.mjs?raw';
 import type { DocPage } from '../types/doclens';
 
-pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+const workerBlob = new Blob([pdfWorkerCode], { type: 'text/javascript' });
+pdfjsLib.GlobalWorkerOptions.workerSrc = URL.createObjectURL(workerBlob);
 
 const MAX_FULL_EDGE = 1400;
 const THUMB_WIDTH = 240;

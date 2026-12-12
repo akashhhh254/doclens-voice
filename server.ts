@@ -47,7 +47,9 @@ function getApiKey(): string | undefined {
     normalizeEnvKey(process.env.GEMINI_API_KEY) ||
     normalizeEnvKey(process.env.GOOGLE_API_KEY) ||
     normalizeEnvKey(process.env.API_KEY) ||
-    normalizeEnvKey(process.env.GOOGLE_GENERATIVE_AI_API_KEY)
+    normalizeEnvKey(process.env.GOOGLE_GENERATIVE_AI_API_KEY) ||
+    normalizeEnvKey(process.env.VITE_GEMINI_API_KEY) ||
+    normalizeEnvKey(process.env.GEMINI_KEY)
   );
 }
 
