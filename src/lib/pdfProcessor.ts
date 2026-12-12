@@ -4,8 +4,8 @@ import type { DocPage } from '../types/doclens';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
-const MAX_FULL_EDGE = 1650;
-const THUMB_WIDTH = 260;
+const MAX_FULL_EDGE = 1400;
+const THUMB_WIDTH = 240;
 
 function createThumbnailFromCanvas(sourceCanvas: HTMLCanvasElement): string {
   const scale = Math.min(1, THUMB_WIDTH / sourceCanvas.width);
@@ -120,7 +120,7 @@ export async function processImageFile(file: File, docId: string): Promise<DocPa
   });
 
   const maxDim = Math.max(img.naturalWidth, img.naturalHeight);
-  const scale = maxDim > 1850 ? 1850 / maxDim : 1;
+  const scale = maxDim > MAX_FULL_EDGE ? MAX_FULL_EDGE / maxDim : 1;
 
   const canvas = document.createElement('canvas');
   canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
@@ -133,11 +133,7 @@ export async function processImageFile(file: File, docId: string): Promise<DocPa
   ctx.fillRect(0, 0, canvas.width, canvas.height);
   ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
 
-  const isPng = file.type === 'image/png';
-  const outMime = isPng ? 'image/png' : 'image/jpeg';
-  const imageDataUrl = isPng
-    ? canvas.toDataURL('image/png')
-    : canvas.toDataURL('image/jpeg', 0.9);
+  const imageDataUrl = canvas.toDataURL('image/jpeg', 0.84);
   const thumbnailDataUrl = createThumbnailFromCanvas(canvas);
 
   return {
@@ -146,7 +142,7 @@ export async function processImageFile(file: File, docId: string): Promise<DocPa
     pageNumber: 1,
     imageDataUrl,
     thumbnailDataUrl,
-    mimeType: outMime,
+    mimeType: 'image/jpeg',
     width: canvas.width,
     height: canvas.height,
     status: 'queued',

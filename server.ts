@@ -46,6 +46,8 @@ async function withRetry<T>(fn: () => Promise<T>, retries = 2): Promise<T> {
       lastErr = err;
       const msg = err instanceof Error ? err.message : String(err);
       const isTransient =
+        err instanceof SyntaxError ||
+        msg.includes("not valid JSON") ||
         msg.includes("429") ||
         msg.includes("503") ||
         msg.includes("500") ||
@@ -58,6 +60,31 @@ async function withRetry<T>(fn: () => Promise<T>, retries = 2): Promise<T> {
     }
   }
   throw lastErr;
+}
+
+function extractAndParseJson<T>(rawText: string, expected: "array" | "object"): T {
+  let cleaned = rawText.trim();
+  // Strip optional markdown code fences
+  cleaned = cleaned
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+
+  try {
+    return JSON.parse(cleaned) as T;
+  } catch {
+    const startChar = expected === "array" ? "[" : "{";
+    const endChar = expected === "array" ? "]" : "}";
+    const firstIdx = cleaned.indexOf(startChar);
+    const lastIdx = cleaned.lastIndexOf(endChar);
+    if (firstIdx !== -1 && lastIdx > firstIdx) {
+      const slice = cleaned.slice(firstIdx, lastIdx + 1);
+      return JSON.parse(slice) as T;
+    }
+    throw new SyntaxError(
+      `Model returned non-JSON output: ${cleaned.slice(0, 120)}`
+    );
+  }
 }
 
 function formatApiError(err: unknown): { status: number; message: string } {
@@ -191,11 +218,13 @@ Rules:
         });
       }
 
-      const response = await withRetry(() =>
-        ai.models.generateContent({
+      const parsed = await withRetry(async () => {
+        const response = await ai.models.generateContent({
           model: "gemini-4-hydrogen",
           contents: { parts },
           config: {
+            systemInstruction:
+              "You are a strict JSON extraction API. Return ONLY valid JSON matching the provided schema. Never output conversational prose or markdown fences.",
             thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
             responseMimeType: "application/json",
             responseSchema: {
@@ -262,11 +291,12 @@ Rules:
               },
             },
           },
-        })
-      );
+        });
 
-      const jsonStr = (response.text ?? "[]").trim();
-      const parsed = JSON.parse(jsonStr);
+        const raw = response.text ?? "[]";
+        return extractAndParseJson<unknown[]>(raw, "array");
+      });
+
       res.json({ pages: parsed });
     } catch (err) {
       const { status, message } = formatApiError(err);
@@ -310,8 +340,8 @@ Rules:
         )
         .join("\n\n");
 
-      const response = await withRetry(() =>
-        ai.models.generateContent({
+      const synthesis = await withRetry(async () => {
+        const response = await ai.models.generateContent({
           model: "gemini-4-hydrogen",
           contents: `Synthesize the following page-by-page analysis of "${docName}" (${totalPages} total pages) into an executive summary and structured findings.
 Only include facts explicitly present in the pages below. Include exact page citations like "Page 1" or "Page 3".
@@ -320,6 +350,8 @@ For "suggestedQuestions", provide 4 helpful, specific questions a user might ask
 
 ${digest}`,
           config: {
+            systemInstruction:
+              "You are a strict JSON extraction API. Return ONLY valid JSON matching the provided schema. Never output conversational prose or markdown fences.",
             thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
             responseMimeType: "application/json",
             responseSchema: {
@@ -368,10 +400,14 @@ ${digest}`,
               ],
             },
           },
-        })
-      );
+        });
 
-      const synthesis = JSON.parse((response.text ?? "{}").trim());
+        return extractAndParseJson<Record<string, unknown>>(
+          response.text ?? "{}",
+          "object"
+        );
+      });
+
       res.json({ synthesis });
     } catch (err) {
       const { status, message } = formatApiError(err);
@@ -596,6 +632,23 @@ Strict Grounding Rules:
       res.status(status).json({ error: message });
     }
   });
+
+  // Ensure API errors (including malformed JSON or oversized bodies) always return JSON
+  app.use(
+    (
+      err: unknown,
+      req: express.Request,
+      res: express.Response,
+      next: express.NextFunction
+    ) => {
+      if (req.path.startsWith("/api/")) {
+        const msg = err instanceof Error ? err.message : "Request error";
+        res.status(400).json({ error: msg });
+        return;
+      }
+      next(err);
+    }
+  );
 
   // Serve Vite dev middleware or static dist in production
   if (!IS_PROD) {

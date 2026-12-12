@@ -31,7 +31,22 @@ import type {
   UploadedDocument,
 } from './types/doclens';
 
-const BATCH_SIZE = 3;
+const BATCH_SIZE = 2;
+
+async function readJsonSafe<T>(res: Response): Promise<T> {
+  const text = await res.text();
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    const clean = text.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    const preview = clean.slice(0, 140);
+    throw new Error(
+      preview
+        ? `Unexpected server response (HTTP ${res.status}): ${preview}`
+        : `Empty server response (HTTP ${res.status})`
+    );
+  }
+}
 
 export default function App() {
   const [documents, setDocuments] = useState<UploadedDocument[]>([]);
@@ -102,8 +117,8 @@ export default function App() {
           ),
         }));
 
-        try {
-          const payloadPages = batch.map((p) => {
+        const analyzeBatchRequest = async (pagesChunk: DocPage[]) => {
+          const payloadPages = pagesChunk.map((p) => {
             const { mimeType, base64Data } = extractBase64FromDataUrl(
               p.imageDataUrl
             );
@@ -120,12 +135,17 @@ export default function App() {
             body: JSON.stringify({ docName, pages: payloadPages }),
           });
 
-          const data = await res.json();
+          const data = await readJsonSafe<{ pages?: PageAnalysis[]; error?: string }>(res);
           if (!res.ok) {
             throw new Error(data.error || `Analysis failed (HTTP ${res.status})`);
           }
+          return (data.pages || []) as PageAnalysis[];
+        };
 
-          const analyses = (data.pages || []) as PageAnalysis[];
+        const applyPageAnalyses = (
+          targetNums: Set<number>,
+          analyses: PageAnalysis[]
+        ) => {
           const analysisByPage = new Map<number, PageAnalysis>();
           for (const a of analyses) {
             analysisByPage.set(a.pageNumber, a);
@@ -133,7 +153,7 @@ export default function App() {
 
           updateDoc(docId, (doc) => {
             const updatedPages = doc.pages.map((p) => {
-              if (!batchNums.has(p.pageNumber)) return p;
+              if (!targetNums.has(p.pageNumber)) return p;
               const found = analysisByPage.get(p.pageNumber);
               if (found) {
                 return { ...p, status: 'ready' as const, analysis: found };
@@ -153,18 +173,50 @@ export default function App() {
               pages: updatedPages,
             };
           });
-        } catch (err) {
-          const errMsg =
-            err instanceof Error ? err.message : 'Batch analysis failed.';
-          updateDoc(docId, (doc) => ({
-            ...doc,
-            error: errMsg,
-            pages: doc.pages.map((p) =>
-              batchNums.has(p.pageNumber)
-                ? { ...p, status: 'error', error: errMsg }
-                : p
-            ),
-          }));
+        };
+
+        try {
+          const analyses = await analyzeBatchRequest(batch);
+          applyPageAnalyses(batchNums, analyses);
+        } catch (batchErr) {
+          // If multi-page batch failed, retry each page individually for resilience
+          if (batch.length > 1) {
+            for (const singlePage of batch) {
+              const singleSet = new Set([singlePage.pageNumber]);
+              try {
+                const singleRes = await analyzeBatchRequest([singlePage]);
+                applyPageAnalyses(singleSet, singleRes);
+              } catch (singleErr) {
+                const errMsg =
+                  singleErr instanceof Error
+                    ? singleErr.message
+                    : 'Page analysis failed.';
+                updateDoc(docId, (doc) => ({
+                  ...doc,
+                  error: errMsg,
+                  pages: doc.pages.map((p) =>
+                    p.pageNumber === singlePage.pageNumber
+                      ? { ...p, status: 'error', error: errMsg }
+                      : p
+                  ),
+                }));
+              }
+            }
+          } else {
+            const errMsg =
+              batchErr instanceof Error
+                ? batchErr.message
+                : 'Batch analysis failed.';
+            updateDoc(docId, (doc) => ({
+              ...doc,
+              error: errMsg,
+              pages: doc.pages.map((p) =>
+                batchNums.has(p.pageNumber)
+                  ? { ...p, status: 'error', error: errMsg }
+                  : p
+              ),
+            }));
+          }
         }
       }
 
@@ -208,7 +260,7 @@ export default function App() {
             })),
           }),
         });
-        const data = await res.json();
+        const data = await readJsonSafe<{ synthesis?: UploadedDocument['synthesis']; error?: string }>(res);
         if (!res.ok) {
           throw new Error(data.error || 'Synthesis failed.');
         }
@@ -409,8 +461,8 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ text: message.text, voiceName: 'Kore' }),
       });
-      const data = await res.json();
-      if (!res.ok) {
+      const data = await readJsonSafe<{ audioBase64?: string; error?: string }>(res);
+      if (!res.ok || !data.audioBase64) {
         throw new Error(data.error || 'TTS failed');
       }
       setLoadingTtsId(null);
@@ -510,7 +562,9 @@ export default function App() {
         });
 
         if (!res.ok) {
-          const errData = await res.json().catch(() => ({}));
+          const errData = await readJsonSafe<{ error?: string }>(res).catch(() => ({
+            error: `Chat error (HTTP ${res.status})`,
+          }));
           throw new Error(errData.error || `Chat error (HTTP ${res.status})`);
         }
 
@@ -531,11 +585,12 @@ export default function App() {
 
           for (const line of lines) {
             if (!line.startsWith('data: ')) continue;
-            const payload = JSON.parse(line.slice(6)) as {
-              delta?: string;
-              done?: boolean;
-              error?: string;
-            };
+            let payload: { delta?: string; done?: boolean; error?: string };
+            try {
+              payload = JSON.parse(line.slice(6));
+            } catch {
+              continue;
+            }
             if (payload.error) {
               throw new Error(payload.error);
             }
