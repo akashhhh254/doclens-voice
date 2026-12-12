@@ -19,9 +19,41 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === "production";
 
-function createGeminiClient(apiVersion?: "v1beta") {
+const PLACEHOLDER_KEYS = new Set([
+  "MY_GEMINI_API_KEY",
+  "YOUR_GEMINI_API_KEY",
+  "YOUR_API_KEY",
+  "GEMINI_API_KEY",
+  "REPLACE_ME",
+]);
+
+function normalizeEnvKey(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  let cleaned = raw.trim();
+  if (
+    (cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+    (cleaned.startsWith("'") && cleaned.endsWith("'"))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  if (!cleaned || PLACEHOLDER_KEYS.has(cleaned.toUpperCase())) {
+    return undefined;
+  }
+  return cleaned;
+}
+
+function getApiKey(): string | undefined {
+  return (
+    normalizeEnvKey(process.env.GEMINI_API_KEY) ||
+    normalizeEnvKey(process.env.GOOGLE_API_KEY) ||
+    normalizeEnvKey(process.env.API_KEY) ||
+    normalizeEnvKey(process.env.GOOGLE_GENERATIVE_AI_API_KEY)
+  );
+}
+
+function createGeminiClient(apiKey: string | undefined, apiVersion?: "v1beta") {
   return new GoogleGenAI({
-    apiKey: process.env.GEMINI_API_KEY,
+    apiKey,
     ...(apiVersion ? { apiVersion } : {}),
     httpOptions: {
       headers: {
@@ -31,11 +63,21 @@ function createGeminiClient(apiVersion?: "v1beta") {
   });
 }
 
-// Standard Gemini client for multimodal analysis, synthesis, and Q&A
-const ai = createGeminiClient();
-// Dedicated v1beta clients for TTS and Live API
-const ttsAi = createGeminiClient("v1beta");
-const liveAi = createGeminiClient("v1beta");
+let cachedKey: string | undefined = getApiKey();
+let ai = createGeminiClient(cachedKey);
+let ttsAi = createGeminiClient(cachedKey, "v1beta");
+let liveAi = createGeminiClient(cachedKey, "v1beta");
+
+function ensureClients() {
+  const key = getApiKey();
+  if (key !== cachedKey) {
+    cachedKey = key;
+    ai = createGeminiClient(key);
+    ttsAi = createGeminiClient(key, "v1beta");
+    liveAi = createGeminiClient(key, "v1beta");
+  }
+  return { key, ai, ttsAi, liveAi };
+}
 
 async function withRetry<T>(fn: () => Promise<T>, retries = 2): Promise<T> {
   let lastErr: unknown;
@@ -87,27 +129,38 @@ function extractAndParseJson<T>(rawText: string, expected: "array" | "object"): 
   }
 }
 
+function sanitizeErrorMessage(raw: string): string {
+  return raw.replace(/AIza[0-9A-Za-z_-]{10,}/g, "[REDACTED_KEY]");
+}
+
 function formatApiError(err: unknown): { status: number; message: string } {
-  const raw = err instanceof Error ? err.message : String(err);
-  if (!process.env.GEMINI_API_KEY) {
+  const raw = sanitizeErrorMessage(
+    err instanceof Error ? err.message : String(err)
+  );
+  if (!getApiKey()) {
     return {
-      status: 500,
+      status: 503,
       message:
-        "GEMINI_API_KEY is not configured. Please check the Settings > Secrets panel.",
+        "Gemini API key is missing or empty. Configure GEMINI_API_KEY in Google AI Studio (Settings > Secrets) or your hosting Environment Variables.",
     };
   }
-  if (raw.includes("API_KEY_INVALID") || raw.includes("PERMISSION_DENIED") || raw.includes("403")) {
+  if (
+    raw.includes("API_KEY_INVALID") ||
+    raw.includes("API key not valid") ||
+    raw.includes("PERMISSION_DENIED") ||
+    raw.includes("403")
+  ) {
     return {
       status: 403,
       message:
-        "Gemini API key was rejected or lacks permission. Please verify your key in Settings > Secrets.",
+        "Gemini API key was rejected or lacks permission. Please verify GEMINI_API_KEY in Settings > Secrets or your Environment Variables.",
     };
   }
   if (raw.includes("RESOURCE_EXHAUSTED") || raw.includes("429")) {
     return {
       status: 429,
       message:
-        "Gemini API rate limit or quota reached. Please wait a moment and try again.",
+        "Gemini API rate limit or quota reached. Please wait a moment and try again, or select a billing-enabled key in Settings > Secrets.",
     };
   }
   return {
@@ -164,16 +217,18 @@ async function startServer() {
   app.get("/api/health", (_req, res) => {
     res.json({
       ok: true,
-      hasApiKey: Boolean(process.env.GEMINI_API_KEY),
+      hasApiKey: Boolean(getApiKey()),
     });
   });
 
   // Analyze a batch of rendered page images (1-4 pages per call) using Gemini multimodal vision
   app.post("/api/analyze-batch", async (req, res) => {
     try {
-      if (!process.env.GEMINI_API_KEY) {
-        res.status(500).json({
-          error: "GEMINI_API_KEY is missing. Configure it in Settings > Secrets.",
+      const { key } = ensureClients();
+      if (!key) {
+        res.status(503).json({
+          error:
+            "Gemini API key is missing or empty. Configure GEMINI_API_KEY in Google AI Studio (Settings > Secrets) or your hosting Environment Variables.",
         });
         return;
       }
@@ -307,9 +362,11 @@ Rules:
   // Synthesize executive summary & cross-page key findings for a completed document
   app.post("/api/synthesize-doc", async (req, res) => {
     try {
-      if (!process.env.GEMINI_API_KEY) {
-        res.status(500).json({
-          error: "GEMINI_API_KEY is missing. Configure it in Settings > Secrets.",
+      const { key } = ensureClients();
+      if (!key) {
+        res.status(503).json({
+          error:
+            "Gemini API key is missing or empty. Configure GEMINI_API_KEY in Google AI Studio (Settings > Secrets) or your hosting Environment Variables.",
         });
         return;
       }
@@ -418,9 +475,11 @@ ${digest}`,
   // Grounded Q&A chat endpoint (SSE streaming) with multimodal page inspection
   app.post("/api/chat", async (req, res) => {
     try {
-      if (!process.env.GEMINI_API_KEY) {
-        res.status(500).json({
-          error: "GEMINI_API_KEY is missing. Configure it in Settings > Secrets.",
+      const { key } = ensureClients();
+      if (!key) {
+        res.status(503).json({
+          error:
+            "Gemini API key is missing or empty. Configure GEMINI_API_KEY in Google AI Studio (Settings > Secrets) or your hosting Environment Variables.",
         });
         return;
       }
@@ -539,9 +598,11 @@ Strict Grounding Rules:
   // Text-to-Speech endpoint using gemini-3.8-flash-lite-tts (returns WAV base64)
   app.post("/api/tts", async (req, res) => {
     try {
-      if (!process.env.GEMINI_API_KEY) {
-        res.status(500).json({
-          error: "GEMINI_API_KEY is missing. Configure it in Settings > Secrets.",
+      const { key } = ensureClients();
+      if (!key) {
+        res.status(503).json({
+          error:
+            "Gemini API key is missing or empty. Configure GEMINI_API_KEY in Google AI Studio (Settings > Secrets) or your hosting Environment Variables.",
         });
         return;
       }
@@ -603,9 +664,11 @@ Strict Grounding Rules:
   // Optional audio clip transcription fallback using gemini-3.5-transcribe
   app.post("/api/transcribe", async (req, res) => {
     try {
-      if (!process.env.GEMINI_API_KEY) {
-        res.status(500).json({
-          error: "GEMINI_API_KEY is missing. Configure it in Settings > Secrets.",
+      const { key } = ensureClients();
+      if (!key) {
+        res.status(503).json({
+          error:
+            "Gemini API key is missing or empty. Configure GEMINI_API_KEY in Google AI Studio (Settings > Secrets) or your hosting Environment Variables.",
         });
         return;
       }
@@ -636,9 +699,11 @@ Strict Grounding Rules:
   // Turn-based voice Q&A endpoint (used automatically if WebSocket /live is unavailable)
   app.post("/api/voice-turn", async (req, res) => {
     try {
-      if (!process.env.GEMINI_API_KEY) {
-        res.status(500).json({
-          error: "GEMINI_API_KEY is missing. Configure it in Settings > Secrets.",
+      const { key } = ensureClients();
+      if (!key) {
+        res.status(503).json({
+          error:
+            "Gemini API key is missing or empty. Configure GEMINI_API_KEY in Google AI Studio (Settings > Secrets) or your hosting Environment Variables.",
         });
         return;
       }
@@ -826,11 +891,12 @@ Strict Grounding Rules:
         };
 
         if (msg.type === "init") {
-          if (!process.env.GEMINI_API_KEY) {
+          const { key } = ensureClients();
+          if (!key) {
             safeSend({
               type: "error",
               message:
-                "GEMINI_API_KEY is not configured. Check Settings > Secrets.",
+                "Gemini API key is missing or empty. Configure GEMINI_API_KEY in Google AI Studio (Settings > Secrets) or your hosting Environment Variables.",
             });
             return;
           }

@@ -345,12 +345,22 @@ export class LiveVoiceController {
         }),
       });
       const text = await res.text();
-      const data = JSON.parse(text) as {
+      let data: {
         userTranscript?: string;
         assistantText?: string;
         audioBase64?: string | null;
         error?: string;
       };
+      try {
+        data = JSON.parse(text);
+      } catch {
+        const preview = text.replace(/<[^>]+>/g, ' ').trim().slice(0, 140);
+        throw new Error(
+          preview
+            ? `Unexpected server response (HTTP ${res.status}): ${preview}`
+            : `Empty server response (HTTP ${res.status})`
+        );
+      }
 
       if (!res.ok) {
         throw new Error(data.error || `Voice request failed (HTTP ${res.status})`);

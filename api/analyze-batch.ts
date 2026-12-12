@@ -1,14 +1,71 @@
 import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import type { IncomingMessage, ServerResponse } from "http";
 
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: {
-    headers: {
-      "User-Agent": "aistudio-build",
-    },
-  },
-});
+const PLACEHOLDER_KEYS = new Set([
+  "MY_GEMINI_API_KEY",
+  "YOUR_GEMINI_API_KEY",
+  "YOUR_API_KEY",
+  "GEMINI_API_KEY",
+  "REPLACE_ME",
+]);
+
+function normalizeEnvKey(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  let cleaned = raw.trim();
+  if (
+    (cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+    (cleaned.startsWith("'") && cleaned.endsWith("'"))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  if (!cleaned || PLACEHOLDER_KEYS.has(cleaned.toUpperCase())) {
+    return undefined;
+  }
+  return cleaned;
+}
+
+function getApiKey(): string | undefined {
+  return (
+    normalizeEnvKey(process.env.GEMINI_API_KEY) ||
+    normalizeEnvKey(process.env.GOOGLE_API_KEY) ||
+    normalizeEnvKey(process.env.API_KEY) ||
+    normalizeEnvKey(process.env.GOOGLE_GENERATIVE_AI_API_KEY)
+  );
+}
+
+function formatApiError(err: unknown): { status: number; message: string } {
+  const raw = (err instanceof Error ? err.message : String(err)).replace(
+    /AIza[0-9A-Za-z_-]{10,}/g,
+    "[REDACTED_KEY]"
+  );
+  if (!getApiKey()) {
+    return {
+      status: 503,
+      message:
+        "Gemini API key is missing or empty. Configure GEMINI_API_KEY in Google AI Studio (Settings > Secrets) or your hosting Environment Variables.",
+    };
+  }
+  if (
+    raw.includes("API_KEY_INVALID") ||
+    raw.includes("API key not valid") ||
+    raw.includes("PERMISSION_DENIED") ||
+    raw.includes("403")
+  ) {
+    return {
+      status: 403,
+      message:
+        "Gemini API key was rejected or lacks permission. Please verify GEMINI_API_KEY in Settings > Secrets or your Environment Variables.",
+    };
+  }
+  if (raw.includes("RESOURCE_EXHAUSTED") || raw.includes("429")) {
+    return {
+      status: 429,
+      message:
+        "Gemini API rate limit or quota reached. Please wait a moment and try again, or select a billing-enabled key.",
+    };
+  }
+  return { status: 500, message: raw || "Failed to analyze page batch." };
+}
 
 function sendJson(res: ServerResponse, status: number, payload: unknown) {
   res.statusCode = status;
@@ -81,12 +138,19 @@ export default async function handler(
   }
 
   try {
-    if (!process.env.GEMINI_API_KEY) {
-      sendJson(res, 500, {
-        error: "GEMINI_API_KEY is missing. Configure it in Settings > Secrets or environment variables.",
+    const apiKey = getApiKey();
+    if (!apiKey) {
+      sendJson(res, 503, {
+        error:
+          "Gemini API key is missing or empty. Configure GEMINI_API_KEY in Google AI Studio (Settings > Secrets) or your hosting Environment Variables.",
       });
       return;
     }
+
+    const ai = new GoogleGenAI({
+      apiKey,
+      httpOptions: { headers: { "User-Agent": "aistudio-build" } },
+    });
 
     const body = await readBody(req);
     const { docName, pages } = body as {
@@ -180,7 +244,7 @@ Rules:
 
     sendJson(res, 200, { pages: parsed });
   } catch (err: unknown) {
-    const raw = err instanceof Error ? err.message : String(err);
-    sendJson(res, 500, { error: raw || "Failed to analyze page batch." });
+    const { status, message } = formatApiError(err);
+    sendJson(res, status, { error: message });
   }
 }

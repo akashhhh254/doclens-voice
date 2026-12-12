@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   FileText,
   MessageSquare,
   Mic,
   Upload,
+  X,
 } from 'lucide-react';
 import { AnalysisWorkspace, type WorkspaceTab } from './components/AnalysisWorkspace';
 import { ChatVoicePanel } from './components/ChatVoicePanel';
@@ -73,6 +75,21 @@ export default function App() {
   const [autoSpeakTextReplies, setAutoSpeakTextReplies] = useState(false);
   const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
   const [loadingTtsId, setLoadingTtsId] = useState<string | null>(null);
+  const [missingKeyNotice, setMissingKeyNotice] = useState(false);
+
+  const checkServerKeyHealth = useCallback(async () => {
+    try {
+      const res = await fetch('/api/health');
+      const data = await readJsonSafe<{ ok?: boolean; hasApiKey?: boolean }>(res);
+      setMissingKeyNotice(res.ok && data.hasApiKey === false);
+    } catch {
+      // ignore transient startup checks
+    }
+  }, []);
+
+  useEffect(() => {
+    checkServerKeyHealth();
+  }, [checkServerKeyHealth]);
 
   const headerFileInputRef = useRef<HTMLInputElement>(null);
   const documentsRef = useRef<UploadedDocument[]>([]);
@@ -470,9 +487,11 @@ export default function App() {
       playWavBase64(data.audioBase64, () => {
         setSpeakingMessageId((curr) => (curr === message.id ? null : curr));
       });
-    } catch {
+    } catch (err) {
       setLoadingTtsId(null);
       setSpeakingMessageId(null);
+      const msg = err instanceof Error ? err.message : 'Speech playback failed.';
+      setVoiceError(msg);
     }
   }, []);
 
@@ -885,6 +904,34 @@ export default function App() {
           </button>
         </div>
       </header>
+
+      {missingKeyNotice && (
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-amber-200 bg-amber-50 px-5 py-2.5 text-xs text-amber-900">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
+            <span>
+              <strong>GEMINI_API_KEY is not configured.</strong> Add it in Google AI Studio (<strong>Settings &gt; Secrets</strong>) or your hosting provider&apos;s <strong>Environment Variables</strong>, then redeploy or restart.
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={checkServerKeyHealth}
+              className="rounded border border-amber-300 bg-white px-2.5 py-1 text-xs font-medium text-amber-900 hover:bg-amber-100 whitespace-nowrap"
+            >
+              Recheck
+            </button>
+            <button
+              type="button"
+              onClick={() => setMissingKeyNotice(false)}
+              aria-label="Dismiss notice"
+              className="rounded p-1 text-amber-700 hover:bg-amber-100"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Main 3-Pane Workspace */}
       <main className="flex min-h-0 flex-1 overflow-hidden">
